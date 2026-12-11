@@ -1,59 +1,95 @@
 <script setup lang="ts">
-import { ref } from 'vue';
-import { useRouter } from 'vue-router';
-import { ArrowRight, ClipboardCopy } from '@lucide/vue';
+import { onMounted, ref } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { ArrowRight, ClipboardCopy, Hash } from '@lucide/vue';
 
+const route = useRoute();
 const router = useRouter();
-const roomId = ref('');
+const roomInput = ref('');
+const showPicker = ref(route.query.select === '1');
+const recentRooms = ref<string[]>(['home']);
 
-const joinRoom = () => {
-  if (roomId.value.trim()) {
-    router.push(`/${roomId.value.trim()}`);
+const loadSavedRooms = () => {
+  try {
+    const raw = localStorage.getItem('clipsync:rooms');
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    const list = Array.isArray(parsed)
+      ? parsed.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : [];
+    if (!list.includes('home')) list.unshift('home');
+    recentRooms.value = list;
+  } catch {
+    recentRooms.value = ['home'];
   }
+};
+
+onMounted(() => {
+  loadSavedRooms();
+  if (!showPicker.value) {
+    const lastRoom = localStorage.getItem('clipsync:lastRoom') || 'home';
+    router.replace(`/${encodeURIComponent(lastRoom)}`);
+  }
+});
+
+const goToRoom = (name: string) => {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) return;
+  router.push(`/${encodeURIComponent(trimmed)}`);
+};
+
+const handleSubmit = () => {
+  goToRoom(roomInput.value);
 };
 </script>
 
 <template>
-  <div class="flex flex-col items-center justify-center min-h-[90vh] px-4">
-    <div class="glass-panel p-8 md:p-12 max-w-md w-full text-center space-y-8 page-enter">
-      
-      <!-- Gradient Icon -->
-      <div class="gradient-icon w-20 h-20 mx-auto">
-        <ClipboardCopy :size="36" stroke-width="1.5" />
-      </div>
-      
-      <!-- Title & Subtitle -->
-      <div class="space-y-3">
-        <h1 class="text-4xl font-extrabold tracking-tight text-text-primary">
-          Clip<span class="bg-gradient-to-r from-accent via-accent-light to-accent-pink bg-clip-text text-transparent">Sync</span>
-        </h1>
-        <p class="text-text-secondary text-base">
-          Share text and files across devices instantly, without setup.
-        </p>
-      </div>
-      
-      <!-- Join Form -->
-      <form @submit.prevent="joinRoom" class="space-y-4 pt-2">
-        <div class="relative">
-          <input 
-            v-model="roomId" 
-            type="text" 
-            placeholder="Enter a room name"
-            required
-            class="input-field text-center text-lg"
-          />
+  <main v-if="showPicker" class="picker-shell">
+    <section class="picker-card" aria-labelledby="picker-title">
+      <div class="brand-lockup">
+        <div class="brand-mark" aria-hidden="true">
+          <ClipboardCopy :size="18" />
         </div>
-        
-        <button type="submit" class="btn-primary w-full flex items-center justify-center gap-2 group text-base">
-          Join Room
-          <ArrowRight :size="18" class="group-hover:translate-x-1 transition-transform" />
-        </button>
+        <div>
+          <h1 id="picker-title" class="dialog-title">ClipSync</h1>
+          <p class="dialog-subtitle">Local network clipboard with 24-hour retention.</p>
+        </div>
+      </div>
+
+      <form @submit.prevent="handleSubmit">
+        <label for="picker-room-input" class="field-label">Room name</label>
+        <input
+          id="picker-room-input"
+          v-model="roomInput"
+          type="text"
+          class="text-input"
+          placeholder="Enter room name"
+          autocomplete="off"
+          required
+        />
+
+        <div class="dialog-actions">
+          <button type="submit" class="btn-primary" style="width: 100%;">
+            <span>Open room</span>
+            <ArrowRight :size="16" />
+          </button>
+        </div>
       </form>
-      
-      <!-- Hint -->
-      <p class="text-xs text-text-muted">
-        Same room name = same clipboard. It's that simple.
-      </p>
-    </div>
-  </div>
+
+      <div v-if="recentRooms.length > 0">
+        <p class="sidebar-label" style="padding: 0 0 8px;">Saved rooms</p>
+        <div class="picker-recent">
+          <button
+            v-for="r in recentRooms"
+            :key="r"
+            type="button"
+            class="btn-secondary"
+            @click="goToRoom(r)"
+          >
+            <Hash :size="13" />
+            <span>{{ r }}</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  </main>
 </template>

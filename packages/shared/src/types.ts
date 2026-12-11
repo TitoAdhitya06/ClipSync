@@ -30,7 +30,7 @@ export interface FileMetadata {
 }
 
 /**
- * Clipboard entry stored in Redis.
+ * Clipboard entry stored in memory with a 24-hour expiration.
  * Contains text content and server timestamp, with optional file metadata.
  */
 export interface ClipboardEntry {

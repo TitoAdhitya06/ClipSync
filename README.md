@@ -2,135 +2,119 @@
 
 Real-time clipboard and file sharing across devices on a local network.
 
-ClipSync lets you share text snippets and files between computers, phones, and tablets connected to the same Wi-Fi or LAN. It requires no user accounts and keeps data within your local environment.
+ClipSync runs as a single lightweight Bun process with no Docker, no Redis, and no database files. It serves the static web interface, WebSocket sync, and temporary file transfers on one port, and keeps each room's history in memory for 24 hours.
 
 ## Features
 
-- Real-time text synchronization across devices in the same room.
+- Single-process Bun server using `--smol` mode, staying under 30 MB RAM at idle.
+- Real-time text sync over WebSocket on the same port as the web UI.
 - Direct file uploads and downloads up to 50 MB.
-- Room pairing via QR code for mobile devices.
-- Ephemeral storage in Redis capped at 50 entries per room with a 24-hour expiration.
-- Automated hourly cleanup of expired file uploads on disk.
-- Automatic local IPv4 detection for network discovery.
+- Ephemeral storage capped at 50 entries per room with automatic 24-hour expiration.
+- Automatic disk cleanup of expired uploaded files on startup and every hour.
+- Automatic redirect to your last used room, one-click text copy, and LAN QR code sharing.
+- Silent Windows background auto-start via Startup script.
 
 ## Repository structure
-
-This repository is a monorepo managed with `pnpm` workspaces:
 
 ```text
 clipboard-lokal/
 ├── apps/
-│   ├── server/          # Bun HTTP and WebSocket backend with Redis
-│   └── web/             # Nuxt 3 and Tailwind CSS frontend
+│   ├── server/          # Bun HTTP, WebSocket, static SPA host, and in-memory TTL store
+│   └── web/             # Nuxt 4 static SPA frontend with Tailwind CSS
 ├── packages/
-│   └── shared/          # Shared TypeScript message types and interfaces
-├── scripts/
-│   └── start.mjs        # Network IP discovery and Docker startup script
-└── docker-compose.yml   # Multi-service deployment definition
+│   └── shared/          # Shared TypeScript message types
+└── scripts/
+    ├── start.mjs                # Foreground launcher
+    ├── autostart-install.ps1    # Register and start hidden Windows background server
+    ├── autostart-uninstall.ps1  # Stop background server and remove Startup entry
+    └── status.ps1               # Check running state, RAM usage, and LAN URLs
 ```
 
 ## Prerequisites
 
 - Node.js >= 20
 - pnpm >= 9
-- Bun >= 1.1 (for running the backend directly)
-- Docker and Docker Compose (for containerized execution)
+- Bun >= 1.1
 
-## Quick start with Docker
+## Quick start
 
-The fastest way to run ClipSync is using Docker Compose.
-
-1. Clone the repository:
-   ```bash
-   git clone <repo-url>
-   cd clipboard-lokal
-   ```
-
-2. Start all services:
-   ```bash
-   npm run docker:up
-   ```
-
-   The script prints the local computer URL and the LAN address for other devices on your network:
-   ```text
-   Access on this Computer: http://localhost:3000
-   Access on other Devices: http://192.168.1.x:3000
-   ```
-
-3. Stop the services when finished:
-   ```bash
-   npm run docker:down
-   ```
-
-## Local development
-
-To run the frontend and backend in development mode without full Docker virtualization:
-
-1. Install workspace dependencies:
+1. Install dependencies:
    ```bash
    pnpm install
    ```
 
-2. Start the local Redis instance:
+2. Build the static frontend once:
    ```bash
-   docker compose up -d redis
+   pnpm build
    ```
 
-3. Copy the environment configuration:
+3. Run in the foreground:
    ```bash
-   cp .env.example .env
+   pnpm start
    ```
 
-4. Start both applications in parallel:
-   ```bash
-   pnpm dev
-   ```
+   Open `http://localhost:3000` on your PC, or scan the QR code in the header from your phone on the same Wi-Fi.
 
-   - Web client: `http://localhost:3000`
-   - Backend server: `http://localhost:3001`
+## Windows background auto-start
 
-## Running tests
+To keep ClipSync running silently in the background every time you log in to Windows, and register `Open ClipSync`, `Start ClipSync`, and `Stop ClipSync` shortcuts in the Start Menu:
 
-Run the server integration tests:
+```bash
+pnpm autostart:install
+```
+
+Start, stop, or open ClipSync manually without changing auto-start:
+
+```bash
+pnpm bg:start
+pnpm bg:stop
+pnpm open
+```
+
+You can also press the Windows key and run `Open ClipSync`, `Start ClipSync`, or `Stop ClipSync` directly from the Start Menu. `Open ClipSync` starts the server automatically if it is stopped and opens `http://localhost:3000`.
+
+Check status, RAM usage, and LAN addresses:
+
+```bash
+pnpm status
+```
+
+Stop the background process and remove both auto-start and Start Menu shortcuts:
+
+```bash
+pnpm autostart:uninstall
+```
+
+## Local development
+
+Start the Bun backend on port `3001` and Nuxt dev server with proxy on port `3000`:
+
+```bash
+WS_PORT=3001 pnpm dev
+```
+
+Run server tests:
 
 ```bash
 pnpm test
 ```
 
-Tests run in isolated execution contexts using Bun test runner and mock Redis storage.
-
 ## Environment variables
 
-Configure these variables in your `.env` file or container environment:
-
-| Variable | Default (Local) | Default (Docker) | Description |
-| :--- | :--- | :--- | :--- |
-| `REDIS_URL` | `redis://localhost:6379` | `redis://redis:6379` | Redis connection URL |
-| `WS_PORT` | `3001` | `3001` | Server HTTP and WebSocket port |
-| `NUXT_PORT` | `3000` | `3000` | Frontend web application port |
-| `UPLOAD_DIR` | `./uploads` | `/data/uploads` | Disk path for uploaded files |
-
-## WebSocket protocol
-
-Clients communicate with the backend over a single WebSocket connection using JSON payloads typed in `@clipboard-lokal/shared`:
-
-| Message type | Sender | Description |
+| Variable | Default | Description |
 | :--- | :--- | :--- |
-| `join` | Client | Subscribes to a room and requests current history. |
-| `paste` | Client | Appends a new text entry to the room. |
-| `sync` | Client | Requests complete room history synchronization. |
-| `history` | Server | Broadcasts recent clipboard items to subscribers. |
-| `file-shared` | Server | Notifies subscribers about an uploaded file. |
-| `error` | Server | Notifies client about processing or storage errors. |
+| `PORT` | `3000` | Unified HTTP, static SPA, and WebSocket port |
+| `UPLOAD_DIR` | `apps/server/uploads` | Temporary disk path for uploaded files |
+| `PUBLIC_DIR` | `apps/web/.output/public` | Path to generated static frontend files |
 
-## HTTP endpoints
+## HTTP and WebSocket endpoints
 
-The backend server exposes the following HTTP routes:
-
-- `GET /health`: Health check endpoint returning HTTP 200.
-- `GET /ip`: Returns active local IPv4 address as JSON.
-- `POST /upload`: Handles multipart form uploads (`roomId` and `file`).
+- `GET /`: Serves the static web application.
+- `GET /health`: Health check returning HTTP 200.
+- `GET /ip`: Returns active local IPv4 address and machine hostname as JSON.
+- `POST /upload`: Handles multipart form uploads with `roomId` and `file`.
 - `GET /files/:roomId/:filename`: Streams uploaded files for download.
+- `WS /ws`: Real-time clipboard sync using JSON payloads from `@clipboard-lokal/shared`.
 
 ## License
 

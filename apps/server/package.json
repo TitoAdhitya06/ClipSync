@@ -4,16 +4,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "bun run --hot src/index.ts",
+    "start": "bun --smol run src/index.ts",
+    "dev": "bun --smol run --hot src/index.ts",
     "test": "bun test --isolate"
   },
   "dependencies": {
-    "@clipboard-lokal/shared": "file:../../packages/shared",
-    "ioredis": "^6.0.0"
+    "@clipboard-lokal/shared": "file:../../packages/shared"
   },
   "devDependencies": {
-    "@types/ioredis-mock": "^8.2.8",
-    "bun-types": "^1.4.0",
-    "ioredis-mock": "^8.13.1"
+    "bun-types": "^1.4.0"
   }
 }

@@ -1,48 +1,136 @@
 import type { Server, ServerWebSocket } from 'bun';
-import { MessageType, ClipboardMessage, ClipboardEntry, HistoryMessage, ErrorMessage, FileSharedMessage } from '@clipboard-lokal/shared';
-import { mkdir, readdir, rm } from 'node:fs/promises';
-import { join } from 'node:path';
-import { existsSync } from 'node:fs';
-import { networkInterfaces } from 'node:os';
-import { redis } from './redis';
+import {
+  MessageType,
+  type ClipboardMessage,
+  type ClipboardEntry,
+  type HistoryMessage,
+  type ErrorMessage,
+  type FileSharedMessage,
+} from '@clipboard-lokal/shared';
+import { mkdir, readdir, rm, stat } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
+import { existsSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { hostname, networkInterfaces } from 'node:os';
+import { HISTORY_TTL_MS, store } from './store';
 
-const PORT = process.env.NODE_ENV === 'test' ? 0 : (process.env.WS_PORT !== undefined ? Number(process.env.WS_PORT) : 3001);
-const MAX_HISTORY = 50;
-const HISTORY_TTL = 86400; // 24 hours in seconds
-const UPLOAD_DIR = process.env.UPLOAD_DIR || join(process.cwd(), 'uploads');
+const IS_TEST = process.env.NODE_ENV === 'test';
+const PORT = IS_TEST ? 0 : Number(process.env.PORT ?? process.env.WS_PORT ?? 3000);
+const UPLOAD_DIR = resolve(process.env.UPLOAD_DIR || join(import.meta.dir, '../uploads'));
+const PUBLIC_DIR = resolve(process.env.PUBLIC_DIR || join(import.meta.dir, '../../web/.output/public'));
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
+const CLEANUP_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
 type WebSocketData = {
   roomId?: string;
   joinedAt?: number;
 };
 
+function isValidSegment(value: string): boolean {
+  return Boolean(value) && !value.includes('..') && !value.includes('/') && !value.includes('\\') && !value.includes('\0');
+}
+
+function getLocalIp(): string {
+  const nets = networkInterfaces();
+  let fallbackIp = 'localhost';
+
+  for (const name of Object.keys(nets)) {
+    const lower = name.toLowerCase();
+    const isVirtual =
+      lower.includes('wsl') ||
+      lower.includes('vbox') ||
+      lower.includes('vmware') ||
+      lower.includes('docker') ||
+      lower.includes('vethernet');
+
+    for (const net of nets[name] || []) {
+      if (net.family !== 'IPv4' || net.internal) continue;
+      if (!isVirtual) return net.address;
+      if (fallbackIp === 'localhost') fallbackIp = net.address;
+    }
+  }
+
+  return fallbackIp;
+}
+
+function serveStatic(pathname: string): Response | null {
+  if (!existsSync(PUBLIC_DIR)) return null;
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    return new Response('Bad Request', { status: 400 });
+  }
+
+  const relativePath = decodedPath.replace(/^\/+/, '');
+  if (relativePath) {
+    const candidate = resolve(PUBLIC_DIR, relativePath);
+    if (candidate.startsWith(PUBLIC_DIR) && existsSync(candidate) && statSync(candidate).isFile()) {
+      const headers: Record<string, string> = {};
+      if (relativePath.startsWith('_nuxt/')) {
+        headers['Cache-Control'] = 'public, max-age=31536000, immutable';
+      }
+      return new Response(Bun.file(candidate), { headers });
+    }
+  }
+
+  // SPA fallback for client-side routes (skip paths with file extensions)
+  const lastSegment = relativePath.split('/').pop() || '';
+  if (lastSegment.includes('.')) {
+    return new Response('Not Found', { status: 404 });
+  }
+
+  const spaEntry = existsSync(join(PUBLIC_DIR, '200.html'))
+    ? join(PUBLIC_DIR, '200.html')
+    : join(PUBLIC_DIR, 'index.html');
+
+  if (existsSync(spaEntry)) {
+    return new Response(Bun.file(spaEntry), {
+      headers: { 'Cache-Control': 'no-cache' },
+    });
+  }
+
+  return null;
+}
+
 export const server = Bun.serve<WebSocketData>({
   port: PORT,
+  hostname: IS_TEST ? '127.0.0.1' : '0.0.0.0',
 
   fetch(req: Request, server: Server<WebSocketData>) {
     const url = new URL(req.url);
+
+    if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+      if (
+        server.upgrade(req, {
+          data: {
+            joinedAt: Date.now(),
+          },
+        })
+      ) {
+        return;
+      }
+      return new Response('WebSocket upgrade failed', { status: 400 });
+    }
 
     if (url.pathname === '/health') {
       return new Response('OK', { status: 200 });
     }
 
     if (url.pathname === '/ip') {
-      const nets = networkInterfaces();
-      let localIp = 'localhost';
-      for (const name of Object.keys(nets)) {
-        for (const net of nets[name] || []) {
-          if (net.family === 'IPv4' && !net.internal) {
-            localIp = net.address;
-            break;
-          }
-        }
-        if (localIp !== 'localhost') break;
-      }
-      return new Response(JSON.stringify({ ip: localIp }), { 
-        status: 200, 
-        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } 
-      });
+      return new Response(
+        JSON.stringify({
+          ip: getLocalIp(),
+          hostname: hostname(),
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'Access-Control-Allow-Origin': '*',
+          },
+        },
+      );
     }
 
     if (url.pathname === '/upload' && req.method === 'POST') {
@@ -53,13 +141,9 @@ export const server = Bun.serve<WebSocketData>({
       return handleFileDownload(url.pathname);
     }
 
-    // Upgrade HTTP request to WebSocket
-    if (server.upgrade(req, {
-      data: {
-        joinedAt: Date.now(),
-      }
-    })) {
-      return;
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const staticRes = serveStatic(url.pathname);
+      if (staticRes) return staticRes;
     }
 
     return new Response('Not Found', { status: 404 });
@@ -67,84 +151,74 @@ export const server = Bun.serve<WebSocketData>({
 
   websocket: {
     idleTimeout: 300,
-    
-    async message(ws: ServerWebSocket<WebSocketData>, message: string | Buffer) {
+
+    message(ws: ServerWebSocket<WebSocketData>, message: string | Buffer) {
+      const raw = typeof message === 'string' ? message : message.toString();
+      if (raw === 'ping') {
+        ws.send('pong');
+        return;
+      }
+
       try {
-        const msg = JSON.parse(message as string) as ClipboardMessage;
-        
+        const msg = JSON.parse(raw) as ClipboardMessage;
+
         switch (msg.type) {
           case MessageType.Join: {
             const { roomId } = msg;
+            if (!isValidSegment(roomId)) {
+              sendError(ws, 'invalid room');
+              return;
+            }
             ws.data.roomId = roomId;
             ws.subscribe(`clipboard:${roomId}`);
-            
-            try {
-              const history = await getHistory(roomId);
-              const response: HistoryMessage = {
-                type: MessageType.History,
-                roomId,
-                payload: history,
-              };
-              ws.send(JSON.stringify(response));
-            } catch (err) {
-              console.error(`[ws] Redis error on join (room: ${roomId}):`, err);
-              sendError(ws, 'storage unavailable');
-            }
+
+            const history = store.getHistory(roomId);
+            const response: HistoryMessage = {
+              type: MessageType.History,
+              roomId,
+              payload: history,
+            };
+            ws.send(JSON.stringify(response));
             break;
           }
-            
+
           case MessageType.Paste: {
             const { roomId, payload } = msg;
-            
+
             if (ws.data.roomId !== roomId) {
               sendError(ws, 'invalid room');
               return;
             }
-            
+
             const entry: ClipboardEntry = {
               text: payload,
               ts: Date.now(),
             };
-            const entryStr = JSON.stringify(entry);
-            
-            try {
-              const key = `clipboard:${roomId}`;
-              await redis.pipeline()
-                .rpush(key, entryStr)
-                .ltrim(key, -MAX_HISTORY, -1)
-                .expire(key, HISTORY_TTL)
-                .exec();
-                
-              // Retrieve updated history and broadcast to room subscribers
-              const history = await getHistory(roomId);
-              const response: HistoryMessage = {
-                type: MessageType.History,
-                roomId,
-                payload: history,
-              };
-              server.publish(`clipboard:${roomId}`, JSON.stringify(response));
-            } catch (err) {
-              console.error(`[ws] Redis error on paste (room: ${roomId}):`, err);
-              sendError(ws, 'storage unavailable');
-            }
+
+            const history = store.appendEntry(roomId, entry);
+            const response: HistoryMessage = {
+              type: MessageType.History,
+              roomId,
+              payload: history,
+            };
+            server.publish(`clipboard:${roomId}`, JSON.stringify(response));
             break;
           }
-            
+
           case MessageType.Sync: {
             const { roomId } = msg;
-            
-            try {
-              const history = await getHistory(roomId);
-              const response: HistoryMessage = {
-                type: MessageType.History,
-                roomId,
-                payload: history,
-              };
-              ws.send(JSON.stringify(response));
-            } catch (err) {
-              console.error(`[ws] Redis error on sync (room: ${roomId}):`, err);
-              sendError(ws, 'storage unavailable');
+            if (!isValidSegment(roomId)) {
+              sendError(ws, 'invalid room');
+              return;
             }
+
+            const history = store.getHistory(roomId);
+            const response: HistoryMessage = {
+              type: MessageType.History,
+              roomId,
+              payload: history,
+            };
+            ws.send(JSON.stringify(response));
             break;
           }
         }
@@ -152,57 +226,60 @@ export const server = Bun.serve<WebSocketData>({
         console.error('[ws] Invalid message:', err);
       }
     },
-    
+
     close(ws: ServerWebSocket<WebSocketData>) {
       if (ws.data.roomId) {
         ws.unsubscribe(`clipboard:${ws.data.roomId}`);
       }
-    }
+    },
   },
 });
-
-async function getHistory(roomId: string): Promise<ClipboardEntry[]> {
-  const items = await redis.lrange(`clipboard:${roomId}`, 0, -1);
-  return items.map(item => JSON.parse(item) as ClipboardEntry);
-}
 
 function sendError(ws: ServerWebSocket<WebSocketData>, payload: string) {
   const errMsg: ErrorMessage = {
     type: MessageType.Error,
-    payload
+    payload,
   };
   ws.send(JSON.stringify(errMsg));
 }
 
-async function handleUpload(req: Request) {
+async function handleUpload(req: Request): Promise<Response> {
   try {
     const formData = await req.formData();
-    const roomId = formData.get('roomId') as string;
-    const file = formData.get('file') as File;
+    const roomId = formData.get('roomId');
+    const file = formData.get('file');
 
-    if (!roomId || !file) {
+    if (typeof roomId !== 'string' || !roomId || !(file instanceof File)) {
       return new Response('Missing roomId or file', { status: 400 });
+    }
+
+    if (!isValidSegment(roomId)) {
+      return new Response('Invalid roomId', { status: 400 });
     }
 
     if (file.size > MAX_FILE_SIZE) {
       return new Response('File too large', { status: 413 });
     }
 
-    const roomDir = join(UPLOAD_DIR, roomId);
-    if (!existsSync(roomDir)) {
-      await mkdir(roomDir, { recursive: true });
+    const filename = basename(file.name);
+    if (!isValidSegment(filename)) {
+      return new Response('Invalid filename', { status: 400 });
     }
 
-    const filename = file.name;
+    const roomDir = join(UPLOAD_DIR, roomId);
+    await mkdir(roomDir, { recursive: true });
+
     const destPath = join(roomDir, filename);
     await Bun.write(destPath, file);
 
-    const fileUrl = `/files/${roomId}/${encodeURIComponent(filename)}`;
-    const ts = Date.now();
+    if (file.size > 5 * 1024 * 1024) {
+      Bun.gc(false);
+    }
 
+    const fileUrl = `/files/${encodeURIComponent(roomId)}/${encodeURIComponent(filename)}`;
     const entry: ClipboardEntry = {
       text: filename,
-      ts,
+      ts: Date.now(),
       file: {
         name: filename,
         size: file.size,
@@ -210,15 +287,8 @@ async function handleUpload(req: Request) {
       },
     };
 
-    const key = `clipboard:${roomId}`;
-    await redis.pipeline()
-      .rpush(key, JSON.stringify(entry))
-      .ltrim(key, -MAX_HISTORY, -1)
-      .expire(key, HISTORY_TTL)
-      .exec();
+    const history = store.appendEntry(roomId, entry);
 
-    // Broadcast updated history and file notification to room subscribers
-    const history = await getHistory(roomId);
     const historyMsg: HistoryMessage = {
       type: MessageType.History,
       roomId,
@@ -243,41 +313,107 @@ async function handleUpload(req: Request) {
   }
 }
 
-async function handleFileDownload(pathname: string) {
+async function handleFileDownload(pathname: string): Promise<Response> {
   const parts = pathname.split('/');
   if (parts.length < 4) return new Response('Not Found', { status: 404 });
-  
-  const roomId = parts[2];
-  const filename = decodeURIComponent(parts.slice(3).join('/'));
-  
+
+  let roomId: string;
+  let filename: string;
+  try {
+    roomId = decodeURIComponent(parts[2] || '');
+    filename = decodeURIComponent(parts.slice(3).join('/'));
+  } catch {
+    return new Response('Bad Request', { status: 400 });
+  }
+
+  if (!isValidSegment(roomId) || !isValidSegment(filename)) {
+    return new Response('Not Found', { status: 404 });
+  }
+
   const filePath = join(UPLOAD_DIR, roomId, filename);
   const file = Bun.file(filePath);
-  
+
   if (!(await file.exists())) {
     return new Response('File not found', { status: 404 });
   }
-  
+
   return new Response(file);
 }
 
-// Hourly disk cleanup for uploaded files when the corresponding room Redis key expires
-setInterval(async () => {
-  try {
-    if (!existsSync(UPLOAD_DIR)) return;
-    
-    const rooms = await readdir(UPLOAD_DIR);
-    for (const roomId of rooms) {
-      const key = `clipboard:${roomId}`;
-      const exists = await redis.exists(key);
-      if (!exists) {
-        const roomDir = join(UPLOAD_DIR, roomId);
-        await rm(roomDir, { recursive: true, force: true });
-        console.log(`[cleanup] Deleted expired files for room ${roomId}`);
-      }
-    }
-  } catch (err) {
-    console.error('[cleanup error]', err);
-  }
-}, 60 * 60 * 1000);
+export async function cleanupExpiredFiles(now = Date.now(), uploadDir = UPLOAD_DIR): Promise<string[]> {
+  const removed: string[] = [];
+  const prunedRooms = new Set(store.pruneExpiredRooms(now));
 
-console.log(`[server] Listening on http://localhost:${server.port}`);
+  if (!existsSync(uploadDir)) return removed;
+
+  const rooms = await readdir(uploadDir);
+  for (const roomId of rooms) {
+    if (store.hasActiveRoom(roomId, now)) continue;
+
+    const roomDir = join(uploadDir, roomId);
+    if (!prunedRooms.has(roomId)) {
+      const dirStat = await stat(roomDir);
+      let newestMtime = dirStat.mtimeMs;
+
+      if (dirStat.isDirectory()) {
+        const files = await readdir(roomDir);
+        for (const f of files) {
+          const fileStat = await stat(join(roomDir, f));
+          if (fileStat.mtimeMs > newestMtime) newestMtime = fileStat.mtimeMs;
+        }
+      }
+
+      if (now - newestMtime < HISTORY_TTL_MS) continue;
+    }
+
+    await rm(roomDir, { recursive: true, force: true });
+    removed.push(roomId);
+    if (!IS_TEST) {
+      console.log(`[cleanup] Deleted expired files for room ${roomId}`);
+    }
+  }
+
+  return removed;
+}
+
+if (!IS_TEST) {
+  const pidFile = resolve(import.meta.dir, '../.clipsync.pid');
+  try {
+    writeFileSync(pidFile, String(process.pid), 'utf8');
+  } catch {
+    // Non-fatal if pid file cannot be written
+  }
+
+  const removePidFile = () => {
+    try {
+      unlinkSync(pidFile);
+    } catch {
+      // Ignore missing or locked pid file on exit
+    }
+  };
+
+  process.on('exit', removePidFile);
+  process.on('SIGINT', () => {
+    removePidFile();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    removePidFile();
+    process.exit(0);
+  });
+
+  cleanupExpiredFiles().catch((err) => {
+    console.error('[cleanup startup error]', err);
+  });
+
+  const cleanupTimer = setInterval(() => {
+    cleanupExpiredFiles().catch((err) => {
+      console.error('[cleanup error]', err);
+    });
+  }, CLEANUP_INTERVAL_MS);
+  cleanupTimer.unref();
+
+  const localIp = getLocalIp();
+  console.log(`[server] ClipSync running on http://localhost:${server.port}`);
+  console.log(`[server] LAN access: http://${localIp}:${server.port} or http://${hostname()}.local:${server.port}`);
+}

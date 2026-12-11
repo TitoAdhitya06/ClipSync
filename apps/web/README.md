@@ -1,52 +1,25 @@
-# ClipSync Web
+# ClipSync web
 
-Web client for ClipSync, built with Nuxt 3 and Tailwind CSS.
+Static SPA client for ClipSync built with Nuxt 4 and Tailwind CSS.
 
 ## Features
 
-- Real-time clipboard synchronization with WebSocket connection.
-- File upload and download support up to 50 MB.
-- QR code modal for mobile device pairing on the local network.
-- Reactive status indicator for connection state.
+- Opens your last used room automatically on `/`, with a header button to switch rooms.
+- Real-time clipboard sync over same-origin WebSocket.
+- One-click text copy with HTTP LAN fallback.
+- File upload and download up to 50 MB.
+- QR code modal that resolves your PC's LAN IP and `.local` hostname automatically.
 
-## Stack
+## Scripts
 
-- Framework: Nuxt 3 with Vue 3
-- Styling: Tailwind CSS v4
-- WebSocket: `@vueuse/core`
-- Icons: `@lucide/vue`
-- QR Code: `qrcode.vue`
-
-## Development
-
-Install dependencies from the repository root:
+Build the static bundle served by `apps/server`:
 
 ```bash
-pnpm install
+pnpm --filter @clipboard-lokal/web generate
 ```
 
-Start the Nuxt development server:
+Run the dev server with proxy to the backend on port `3001`:
 
 ```bash
-pnpm dev
+pnpm --filter @clipboard-lokal/web dev
 ```
-
-The web client runs at `http://localhost:3000` by default.
-
-## Production build
-
-Build the application for production:
-
-```bash
-pnpm build
-```
-
-Preview the production build locally:
-
-```bash
-pnpm preview
-```
-
-## Environment variables
-
-- `NUXT_PORT`: Web server port (default: `3000`).

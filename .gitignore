@@ -25,6 +25,10 @@ auth.json
 /data/
 uploads/
 apps/server/uploads/
+.clipsync.pid
+scripts/start-hidden.vbs
+scripts/stop-hidden.vbs
+scripts/open-hidden.vbs
 
 # IDE and editors
 .idea/
